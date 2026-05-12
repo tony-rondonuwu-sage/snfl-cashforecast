@@ -10,12 +10,12 @@ CREATE STORAGE INTEGRATION IF NOT EXISTS sage_ai_s3_integration
     TYPE = EXTERNAL_STAGE
     STORAGE_PROVIDER = 'S3'
     ENABLED = TRUE
-    STORAGE_AWS_ROLE_ARN = 'arn:aws:iam::374322211295:role/ia-dds-snowflake'
-    STORAGE_ALLOWED_LOCATIONS = ('s3://sail-mercury-intacct-data-extract-development-eu-west-1/'); 
+    STORAGE_AWS_ROLE_ARN = 'arn:aws:iam::144866517101:role/ia-sf-pipeline-ai'
+    STORAGE_ALLOWED_LOCATIONS = ('s3://sail-mercury-intacct-data-extract-development/'); 
 
 CREATE OR REPLACE STAGE sage_ai_export_stage
     STORAGE_INTEGRATION = sage_ai_s3_integration
-    URL = 's3://sail-mercury-intacct-data-extract-development-eu-west-1/'
+    URL = 's3://sail-mercury-intacct-data-extract-development/'
     FILE_FORMAT = (TYPE = PARQUET);
 
 CREATE FILE FORMAT IF NOT EXISTS json_ff TYPE = JSON;
@@ -308,7 +308,7 @@ AS
 $$
 DECLARE
     v_export_timestamp TIMESTAMP_NTZ := DATE_TRUNC('SECOND', CURRENT_TIMESTAMP());
-    v_export_timestamp_str VARCHAR := TO_VARCHAR(v_export_timestamp, 'YYYYMMDDHH24MISS');
+    v_export_date_iter VARCHAR;
     v_export_date DATE := CURRENT_DATE();
     v_iteration NUMBER;
     v_iteration_padded VARCHAR;
@@ -354,9 +354,10 @@ BEGIN
     SELECT COALESCE(MAX(iteration), 0) + 1 INTO v_iteration 
     FROM export_manifest WHERE date = :v_export_date AND pod_name = :v_pod_name AND feature = :p_feature;
     v_iteration_padded := LPAD(TO_VARCHAR(v_iteration), 6, '0');
+    v_export_date_iter := TO_VARCHAR(v_export_date, 'YYYYMMDD') || v_iteration_padded;
     v_debug := v_debug || '[4] iteration=' || v_iteration || ', iteration_padded=' || v_iteration_padded || '\n';
     
-    v_manifest_file_name := v_pod_name || '.' || v_manifest_file_prefix || '_' || TO_VARCHAR(v_export_date, 'YYYYMMDD') || v_iteration_padded;
+    v_manifest_file_name := v_pod_name || '.' || v_manifest_file_prefix || '_' || v_export_date_iter;
     v_debug := v_debug || '[5] manifest_file_name=' || v_manifest_file_name || '\n';
     
     INSERT INTO export_manifest (date, iteration, export_timestamp, manifest_file_name, pod_name, feature)
@@ -382,7 +383,7 @@ BEGIN
         res := (EXECUTE IMMEDIATE :v_sql);
         FOR cny_rec IN res DO
             v_cny := cny_rec.cny_;
-            v_file_path := v_s3_feature_path || '/' || v_s3_export_path || '/' || v_cny || '/' || v_export_name || '_UPSERT_' || v_export_timestamp_str || '_';
+            v_file_path := v_s3_feature_path || '/' || v_s3_export_path || '/' || v_cny || '/' || v_export_name || '_UPSERT_' || v_export_date_iter || '_';
             v_debug := v_debug || '[10] Processing upsert cny_=' || v_cny || ', file_path=' || v_file_path || '\n';
             
             INSERT INTO export_data_files (manifest_file_id, view_name, file_path, export_type)
@@ -428,7 +429,7 @@ BEGIN
         res := (EXECUTE IMMEDIATE :v_sql);
         FOR cny_rec IN res DO
             v_cny := cny_rec.cny_;
-            v_file_path := v_s3_feature_path || '/' || v_s3_export_path || '/' || v_cny || '/' || v_export_name || '_DELETE_' || v_export_timestamp_str || '_';
+            v_file_path := v_s3_feature_path || '/' || v_s3_export_path || '/' || v_cny || '/' || v_export_name || '_DELETE_' || v_export_date_iter || '_';
             v_debug := v_debug || '[16] Processing delete cny_=' || v_cny || ', file_path=' || v_file_path || '\n';
             
             INSERT INTO export_data_files (manifest_file_id, view_name, file_path, export_type)
@@ -449,7 +450,7 @@ BEGIN
             
             BEGIN
                 v_sql := 'COPY INTO @' || v_s3_stage || '/' || v_file_path || ' ' ||
-                         'FROM (SELECT cny_, record_, tablename, stream_ts FROM ' || v_delete_table || ' ' ||
+                         'FROM (SELECT record_ key, stream_ts deleted_timestamp FROM ' || v_delete_table || ' ' ||
                          'WHERE data_file_id = ' || v_data_file_id || ') ' ||
                          'MAX_FILE_SIZE = 268435456 ' ||
                          'INCLUDE_QUERY_ID = FALSE ' ||
@@ -559,3 +560,351 @@ AS
 ALTER TASK cf_task_export_to_s3 RESUME;
 ALTER TASK cf_task_consume_streams RESUME;
 
+
+-- ============================================================================
+-- SECTION 7: NOTIFICATIONS (SLACK + CONFLUENCE)
+-- ============================================================================
+
+-- 7a. Secrets DB (ACCOUNTADMIN only)
+CREATE DATABASE IF NOT EXISTS SECRETS_DB;
+REVOKE ALL PRIVILEGES ON DATABASE SECRETS_DB FROM ROLE PUBLIC;
+CREATE SCHEMA IF NOT EXISTS SECRETS_DB.SECRETS WITH MANAGED ACCESS;
+REVOKE ALL PRIVILEGES ON SCHEMA SECRETS_DB.SECRETS FROM ROLE PUBLIC;
+
+-- 7b. Secrets (token only, never full URLs or passwords)
+CREATE OR REPLACE SECRET SECRETS_DB.SECRETS.SLACK_WEBHOOK_SECRET
+  TYPE = GENERIC_STRING
+  SECRET_STRING = '<YOUR_SLACK_WEBHOOK_TOKEN>';
+
+CREATE OR REPLACE SECRET SECRETS_DB.SECRETS.CONFLUENCE_CREDS
+  TYPE = PASSWORD
+  USERNAME = '<YOUR_CONFLUENCE_USERNAME>'
+  PASSWORD = '<YOUR_CONFLUENCE_API_TOKEN>';
+
+-- 7c. Python UDF for Slack messaging (uses external access integration)
+CREATE OR REPLACE FUNCTION send_slack_notification(message STRING)
+RETURNS STRING
+LANGUAGE PYTHON
+RUNTIME_VERSION = '3.11'
+HANDLER = 'send_message'
+EXTERNAL_ACCESS_INTEGRATIONS = (SLACK_WEBHOOK_INTEGRATION)
+SECRETS = ('slack_secret' = SECRETS_DB.SECRETS.SLACK_WEBHOOK_SECRET)
+PACKAGES = ('requests')
+AS
+$$
+import requests
+import _snowflake
+
+def send_message(message):
+    token = _snowflake.get_generic_secret_string('slack_secret')
+    url = f'https://hooks.slack.com/services/{token}'
+    payload = {'text': message}
+    resp = requests.post(url, json=payload, timeout=30)
+    return f'Status: {resp.status_code}, Body: {resp.text}'
+$$;
+
+-- 7d. Python UDF for Confluence publishing (hierarchical: year > month > pod > run)
+CREATE OR REPLACE FUNCTION publish_to_confluence(
+    pod_name STRING, run_status STRING, run_date STRING, run_ts STRING,
+    iteration STRING, stream_result STRING, export_summary STRING,
+    manifest_name STRING, pods_status STRING, debug_log STRING,
+    error_step STRING, error_message STRING
+)
+RETURNS STRING
+LANGUAGE PYTHON
+RUNTIME_VERSION = '3.11'
+HANDLER = 'publish'
+EXTERNAL_ACCESS_INTEGRATIONS = (CONFLUENCE_ACCESS_INTEGRATION)
+SECRETS = ('confluence_creds' = SECRETS_DB.SECRETS.CONFLUENCE_CREDS)
+PACKAGES = ('requests')
+AS
+$$
+import requests
+import _snowflake
+import json
+import datetime
+
+BASE_URL = 'https://intacct.atlassian.net/wiki/rest/api'
+SPACE_KEY = 'OPS'
+PARENT_PAGE_ID = '5122359333'
+
+def get_session():
+    creds = _snowflake.get_username_password('confluence_creds')
+    s = requests.Session()
+    s.auth = (creds.username, creds.password)
+    s.headers.update({'Content-Type': 'application/json', 'Accept': 'application/json'})
+    return s
+
+def find_child_page(session, parent_id, title):
+    url = f'{BASE_URL}/content/{parent_id}/child/page'
+    start = 0
+    while True:
+        params = {'limit': 50, 'start': start}
+        resp = session.get(url, params=params, timeout=30)
+        if resp.status_code != 200:
+            return None
+        data = resp.json()
+        results = data.get('results', [])
+        for r in results:
+            if r['title'] == title:
+                return r['id']
+        if len(results) < 50:
+            break
+        start += 50
+    return None
+
+def create_page(session, parent_id, title, body_html):
+    url = f'{BASE_URL}/content'
+    payload = {
+        'type': 'page',
+        'title': title,
+        'space': {'key': SPACE_KEY},
+        'ancestors': [{'id': str(parent_id)}],
+        'body': {'storage': {'value': body_html, 'representation': 'storage'}}
+    }
+    resp = session.post(url, json=payload, timeout=30)
+    return resp
+
+def set_full_width(session, page_id):
+    url = f'{BASE_URL}/content/{page_id}/property/content-appearance-published'
+    payload = {
+        'key': 'content-appearance-published',
+        'value': {'appearance': 'full-width'},
+        'version': {'number': 1}
+    }
+    resp = session.post(url, json=payload, timeout=15)
+    if resp.status_code not in (200, 201):
+        url2 = f'{BASE_URL}/content/{page_id}/property/content-appearance-draft'
+        payload2 = {
+            'key': 'content-appearance-draft',
+            'value': {'appearance': 'full-width'},
+            'version': {'number': 1}
+        }
+        session.post(url2, json=payload2, timeout=15)
+
+def find_or_create(session, parent_id, title):
+    page_id = find_child_page(session, parent_id, title)
+    if page_id:
+        return page_id, None
+    resp = create_page(session, parent_id, title, f'<p>{title}</p>')
+    if resp.status_code in (200, 201):
+        return resp.json()['id'], None
+    return None, f'{resp.status_code}: {resp.text[:300]}'
+
+def build_html(pod_name, run_status, run_date, run_ts, iteration, stream_result,
+               export_summary, manifest_name, pods_status, debug_log, error_step, error_message):
+    status_color = '#2e7d32' if run_status == 'SUCCESS' else '#c62828'
+    status_icon = '&#9989;' if run_status == 'SUCCESS' else '&#10060;'
+    content = f'''
+    <ac:structured-macro ac:name="panel" ac:schema-version="1">
+      <ac:parameter ac:name="borderColor">{status_color}</ac:parameter>
+      <ac:parameter ac:name="titleBGColor">{status_color}</ac:parameter>
+      <ac:parameter ac:name="titleColor">#ffffff</ac:parameter>
+      <ac:parameter ac:name="title">{status_icon} Pipeline {run_status}</ac:parameter>
+      <ac:rich-text-body>
+        <table style="width:100%">
+          <tr><th style="width:15%">Date</th><td style="width:35%">{run_date}</td><th style="width:15%">Time (UTC)</th><td style="width:35%">{run_ts}</td></tr>
+          <tr><th>Pod</th><td>{pod_name}</td><th>Iteration</th><td>{iteration}</td></tr>
+          <tr><th>Manifest</th><td colspan="3"><code>{manifest_name}</code></td></tr>
+          <tr><th>Pod Status</th><td colspan="3">{pods_status}</td></tr>
+        </table>
+      </ac:rich-text-body>
+    </ac:structured-macro>'''
+    if run_status != 'SUCCESS' and error_step:
+        content += f'''
+        <ac:structured-macro ac:name="warning" ac:schema-version="1">
+          <ac:rich-text-body>
+            <p><strong>Failed Step:</strong> <code>{error_step}</code></p>
+            <p><strong>Error:</strong></p>
+            <ac:structured-macro ac:name="code" ac:schema-version="1">
+              <ac:plain-text-body><![CDATA[{error_message}]]></ac:plain-text-body>
+            </ac:structured-macro>
+          </ac:rich-text-body>
+        </ac:structured-macro>'''
+    content += f'''
+    <h3>Stream Processing</h3>
+    <ac:structured-macro ac:name="code" ac:schema-version="1">
+      <ac:parameter ac:name="language">text</ac:parameter>
+      <ac:parameter ac:name="title">Stream Results</ac:parameter>
+      <ac:plain-text-body><![CDATA[{stream_result or 'N/A'}]]></ac:plain-text-body>
+    </ac:structured-macro>
+    <h3>Export Summary</h3>
+    <ac:structured-macro ac:name="code" ac:schema-version="1">
+      <ac:parameter ac:name="language">text</ac:parameter>
+      <ac:parameter ac:name="title">Export Details</ac:parameter>
+      <ac:plain-text-body><![CDATA[{export_summary or 'N/A'}]]></ac:plain-text-body>
+    </ac:structured-macro>
+    <h3>Debug Log</h3>
+    <ac:structured-macro ac:name="expand" ac:schema-version="1">
+      <ac:parameter ac:name="title">Click to expand full debug log</ac:parameter>
+      <ac:rich-text-body>
+        <ac:structured-macro ac:name="code" ac:schema-version="1">
+          <ac:parameter ac:name="language">text</ac:parameter>
+          <ac:parameter ac:name="title">Debug Log</ac:parameter>
+          <ac:parameter ac:name="collapse">true</ac:parameter>
+          <ac:plain-text-body><![CDATA[{debug_log or 'No debug log available'}]]></ac:plain-text-body>
+        </ac:structured-macro>
+      </ac:rich-text-body>
+    </ac:structured-macro>'''
+
+    html = f'''<ac:layout>
+      <ac:layout-section ac:type="single">
+        <ac:layout-cell>{content}</ac:layout-cell>
+      </ac:layout-section>
+    </ac:layout>'''
+    return html
+
+def publish(pod_name, run_status, run_date, run_ts, iteration, stream_result,
+            export_summary, manifest_name, pods_status, debug_log, error_step, error_message):
+    try:
+        session = get_session()
+        now = datetime.datetime.utcnow()
+        year_str = str(now.year)
+        month_str = now.strftime('%B')
+        year_title = f'CF {year_str}'
+        month_title = f'CF {year_str} - {month_str}'
+        pod_title = f'CF {year_str} - {month_str} - {pod_name}'
+        page_title = f'{pod_name} - {run_date} Run #{iteration} - {run_status}'
+        year_id, err = find_or_create(session, PARENT_PAGE_ID, year_title)
+        if not year_id:
+            return f'ERROR: Year page: {err}'
+        month_id, err = find_or_create(session, year_id, month_title)
+        if not month_id:
+            return f'ERROR: Month page: {err}'
+        pod_id, err = find_or_create(session, month_id, pod_title)
+        if not pod_id:
+            return f'ERROR: Pod page: {err}'
+        body_html = build_html(pod_name, run_status, run_date, run_ts, iteration,
+                               stream_result, export_summary, manifest_name, pods_status,
+                               debug_log, error_step, error_message)
+        resp = create_page(session, pod_id, page_title, body_html)
+        if resp.status_code in (200, 201):
+            page_data = resp.json()
+            page_id = page_data['id']
+            set_full_width(session, page_id)
+            page_url = f"https://intacct.atlassian.net/wiki{page_data['_links']['webui']}"
+            return f'OK|{page_url}'
+        else:
+            return f'ERROR: {resp.status_code} - {resp.text[:500]}'
+    except Exception as e:
+        return f'EXCEPTION: {str(e)[:500]}'
+$$;
+
+-- 7e. Pipeline wrapper with Slack notification + Confluence logging
+CREATE OR REPLACE PROCEDURE cf_run_pipeline_with_notification()
+RETURNS STRING
+LANGUAGE SQL
+AS
+$$
+DECLARE
+    v_stream_result STRING;
+    v_export_result STRING;
+    v_slack_message STRING;
+    v_slack_response STRING;
+    v_confluence_response STRING;
+    v_confluence_url STRING DEFAULT '';
+    v_status STRING DEFAULT 'SUCCESS';
+    v_failed_step STRING DEFAULT '';
+    v_error_message STRING DEFAULT '';
+    v_run_ts STRING DEFAULT TO_VARCHAR(CURRENT_TIMESTAMP(), 'YYYY-MM-DD HH24:MI:SS');
+    v_run_date STRING DEFAULT TO_VARCHAR(CURRENT_DATE(), 'YYYY-MM-DD');
+    v_pod_name STRING;
+    v_region STRING;
+    v_export_summary STRING DEFAULT '';
+    v_debug_log STRING DEFAULT '';
+    v_all_pods_complete STRING DEFAULT '';
+    v_manifest STRING DEFAULT '';
+    v_iteration STRING DEFAULT '';
+    v_sep STRING DEFAULT '================================';
+BEGIN
+    SELECT pod_name, region INTO v_pod_name, v_region FROM conf_pod LIMIT 1;
+
+    BEGIN
+        CALL cf_process_stream_changes() INTO v_stream_result;
+    EXCEPTION
+        WHEN OTHER THEN
+            v_status := 'FAILED';
+            v_failed_step := 'cf_process_stream_changes';
+            v_error_message := SQLERRM;
+    END;
+
+    IF (v_status = 'SUCCESS') THEN
+        BEGIN
+            CALL cf_export_to_s3() INTO v_export_result;
+            IF (v_export_result LIKE '%--- DEBUG LOG ---%') THEN
+                v_export_summary := TRIM(SPLIT_PART(v_export_result, '--- DEBUG LOG ---', 1));
+                v_debug_log := TRIM(SPLIT_PART(v_export_result, '--- DEBUG LOG ---', 2));
+            ELSE
+                v_export_summary := v_export_result;
+            END IF;
+            IF (v_export_result LIKE '%All pods complete: true%') THEN
+                v_all_pods_complete := 'All pods complete';
+            ELSE
+                v_all_pods_complete := 'Waiting for other pods';
+            END IF;
+            IF (v_export_result LIKE '%Manifest:%') THEN
+                v_manifest := TRIM(SPLIT_PART(SPLIT_PART(v_export_result, 'Manifest: ', 2), ' |', 1));
+            END IF;
+        EXCEPTION
+            WHEN OTHER THEN
+                v_status := 'FAILED';
+                v_failed_step := 'cf_export_to_s3';
+                v_error_message := SQLERRM;
+        END;
+    END IF;
+
+    SELECT COALESCE(MAX(iteration), 0) INTO v_iteration
+    FROM export_manifest WHERE date = CURRENT_DATE() AND pod_name = :v_pod_name AND feature = 'cf';
+
+    SELECT publish_to_confluence(
+        :v_pod_name, :v_status, :v_run_date, :v_run_ts,
+        TO_VARCHAR(:v_iteration),
+        :v_stream_result, :v_export_summary, :v_manifest,
+        :v_all_pods_complete, :v_debug_log,
+        :v_failed_step, :v_error_message
+    ) INTO v_confluence_response;
+
+    IF (v_confluence_response LIKE 'OK|%') THEN
+        v_confluence_url := SUBSTR(v_confluence_response, 4);
+    END IF;
+
+    IF (v_status = 'SUCCESS') THEN
+        v_slack_message := v_sep || '\n' ||
+            ':white_check_mark: *CF Data Export Pipeline -- SUCCESS*\n' ||
+            v_sep || '\n' ||
+            ':calendar: *Date:* ' || v_run_date || '  |  :clock3: ' || v_run_ts || ' UTC\n' ||
+            ':label: *Pod:* ' || v_pod_name || '  |  *Region:* ' || v_region || '\n\n' ||
+            ':inbox_tray: *Stream Processing:*\n' ||
+            '```' || v_stream_result || '```\n' ||
+            ':outbox_tray: *S3 Export:*\n' ||
+            '>  Manifest: `' || v_manifest || '`\n' ||
+            '>  :checkered_flag: ' || v_all_pods_complete || '\n';
+    ELSE
+        v_slack_message := v_sep || '\n' ||
+            ':x: *CF Data Export Pipeline -- FAILED*\n' ||
+            v_sep || '\n' ||
+            ':calendar: *Date:* ' || v_run_date || '  |  :clock3: ' || v_run_ts || ' UTC\n' ||
+            ':label: *Pod:* ' || v_pod_name || '  |  *Region:* ' || v_region || '\n\n' ||
+            ':boom: *Failed Step:* `' || v_failed_step || '`\n' ||
+            ':page_with_curl: *Error:*\n```' || v_error_message || '```\n';
+        IF (v_failed_step = 'cf_export_to_s3') THEN
+            v_slack_message := v_slack_message ||
+                '\n:inbox_tray: *Stream Processing:* Completed successfully\n';
+        ELSE
+            v_slack_message := v_slack_message ||
+                '\n:warning: Export step was skipped due to upstream failure.\n';
+        END IF;
+    END IF;
+
+    IF (v_confluence_url != '') THEN
+        v_slack_message := v_slack_message || '\n:page_facing_up: *Full Log:* ' || v_confluence_url || '\n';
+    ELSE
+        v_slack_message := v_slack_message || '\n:warning: Confluence publish failed: ' || v_confluence_response || '\n';
+    END IF;
+    v_slack_message := v_slack_message || v_sep;
+
+    SELECT send_slack_notification(:v_slack_message) INTO v_slack_response;
+
+    RETURN v_status || ' | Slack: ' || v_slack_response || ' | Confluence: ' || v_confluence_response;
+END;
+$$;
