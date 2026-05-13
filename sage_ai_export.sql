@@ -191,25 +191,25 @@ BEGIN
         v_tablename := rec.tablename;
         v_view_name := p_feature || '_enabled_' || v_tablename;
         v_stream_name := p_feature || '_enabled_st_' || v_tablename;
-        
-        v_sql := 'CREATE VIEW IF NOT EXISTS ' || v_view_name || ' AS ' ||
+        v_sql := 'CREATE OR REPLACE VIEW ' || v_view_name || ' AS ' ||
                  'SELECT m1.* FROM ICRW_SCHEMA.' || v_tablename || ' m1 ' ||
                  'INNER JOIN ICRW_SCHEMA.companypref cp ' ||
                  'ON m1.cny_ = cp.cny_ ' ||
                  'AND cp.property = ''ENABLECASHFLOW'' ' ||
                  'AND cp.value = ''T''';
         EXECUTE IMMEDIATE v_sql;
-        
-        v_sql := 'CREATE STREAM IF NOT EXISTS ' || v_stream_name || ' ON VIEW ' || v_view_name;
+
+        v_sql := 'CREATE OR REPLACE STREAM ' || v_stream_name || ' ON VIEW ' || v_view_name;
         EXECUTE IMMEDIATE v_sql;
-        
+
         v_count := v_count + 1;
     END FOR;
-    
+
     RETURN 'Created ' || v_count || ' views and streams for feature: ' || p_feature;
 END;
 $$;
 
+--To do Process streams first before recreating views and streams
 CALL create_views_and_streams('cf');
 
 -- ============================================================================
@@ -338,6 +338,9 @@ DECLARE
     v_debug VARCHAR DEFAULT '';
     v_upsert_table VARCHAR;
     v_delete_table VARCHAR;
+    v_start_time TIMESTAMP_NTZ := CURRENT_TIMESTAMP();
+    v_timeout_minutes NUMBER := 60;
+    v_timed_out BOOLEAN := FALSE;
     res RESULTSET;
     res2 RESULTSET;
 BEGIN
@@ -374,7 +377,7 @@ BEGIN
         v_export_name := UPPER(rec.viewname);
         v_tablename := rec.tablename;
         v_extra_filter_clause := IFF(rec.extra_filter IS NOT NULL, ' AND ' || rec.extra_filter, '');
-        v_base_filter := 'tablename = ''' || v_tablename || ''' AND (data_file_id IS NULL OR data_file_id IN (SELECT id FROM export_data_files WHERE status = ''Failed''))' || v_extra_filter_clause;
+        v_base_filter := 'tablename = ''' || v_tablename || ''' AND (data_file_id IS NULL OR data_file_id IN (SELECT id FROM export_data_files WHERE status IN (''Failed'', ''In-progress'')))' || v_extra_filter_clause;
         v_debug := v_debug || '[8] Processing view=' || v_viewname || ', tablename=' || v_tablename || '\n';
         v_debug := v_debug || '[8a] base_filter=' || v_base_filter || '\n';
         
@@ -382,6 +385,11 @@ BEGIN
         v_debug := v_debug || '[9] Upsert SQL=' || v_sql || '\n';
         res := (EXECUTE IMMEDIATE :v_sql);
         FOR cny_rec IN res DO
+            IF (DATEDIFF('minute', v_start_time, CURRENT_TIMESTAMP()) >= v_timeout_minutes) THEN
+                v_timed_out := TRUE;
+                v_debug := v_debug || '[TIMEOUT] Exceeded ' || v_timeout_minutes || ' minutes during upsert CNY loop\n';
+                BREAK;
+            END IF;
             v_cny := cny_rec.cny_;
             v_file_path := v_s3_feature_path || '/' || v_s3_export_path || '/' || v_cny || '/' || v_export_name || '_UPSERT_' || v_export_date_iter || '_';
             v_debug := v_debug || '[10] Processing upsert cny_=' || v_cny || ', file_path=' || v_file_path || '\n';
@@ -407,6 +415,7 @@ BEGIN
                          'FROM (SELECT v.* FROM ' || v_viewname || ' v ' ||
                          'WHERE v.cnyNumber = ''' || v_cny || ''' ' ||
                          'AND (TO_NUMBER(v.cnyNumber), TO_NUMBER(v.key)) IN (SELECT cny_, record_ FROM ' || v_upsert_table || ' WHERE data_file_id = ' || v_data_file_id || ')) ' ||
+                         'SINGLE = TRUE ' ||
                          'MAX_FILE_SIZE = 268435456 ' ||
                          'INCLUDE_QUERY_ID = FALSE ' ||
                          'HEADER = TRUE';
@@ -424,10 +433,18 @@ BEGIN
             END;
         END FOR;
         
+        IF (v_timed_out) THEN
+            BREAK;
+        END IF;
         v_sql := 'SELECT DISTINCT cny_ FROM ' || v_delete_table || ' WHERE ' || v_base_filter;
         v_debug := v_debug || '[15] Delete SQL=' || v_sql || '\n';
         res := (EXECUTE IMMEDIATE :v_sql);
         FOR cny_rec IN res DO
+            IF (DATEDIFF('minute', v_start_time, CURRENT_TIMESTAMP()) >= v_timeout_minutes) THEN
+                v_timed_out := TRUE;
+                v_debug := v_debug || '[TIMEOUT] Exceeded ' || v_timeout_minutes || ' minutes during delete CNY loop\n';
+                BREAK;
+            END IF;
             v_cny := cny_rec.cny_;
             v_file_path := v_s3_feature_path || '/' || v_s3_export_path || '/' || v_cny || '/' || v_export_name || '_DELETE_' || v_export_date_iter || '_';
             v_debug := v_debug || '[16] Processing delete cny_=' || v_cny || ', file_path=' || v_file_path || '\n';
@@ -452,6 +469,7 @@ BEGIN
                 v_sql := 'COPY INTO @' || v_s3_stage || '/' || v_file_path || ' ' ||
                          'FROM (SELECT record_ key, stream_ts deleted_timestamp FROM ' || v_delete_table || ' ' ||
                          'WHERE data_file_id = ' || v_data_file_id || ') ' ||
+                         'SINGLE = TRUE ' ||
                          'MAX_FILE_SIZE = 268435456 ' ||
                          'INCLUDE_QUERY_ID = FALSE ' ||
                          'HEADER = TRUE';
@@ -470,10 +488,18 @@ BEGIN
         END FOR;
         
         v_result := v_result || IFF(v_result != '', ', ', '') || v_viewname;
+        IF (v_timed_out) THEN
+            BREAK;
+        END IF;
     END FOR;
     
-    UPDATE export_manifest SET status = 'Completed' WHERE id = :v_manifest_id;
-    v_debug := v_debug || '[21] Completed export. manifest_id=' || v_manifest_id || '\n';
+    IF (v_timed_out) THEN
+        UPDATE export_manifest SET status = 'Partial' WHERE id = :v_manifest_id;
+        v_debug := v_debug || '[21] Partial export due to timeout. manifest_id=' || v_manifest_id || '\n';
+    ELSE
+        UPDATE export_manifest SET status = 'Completed' WHERE id = :v_manifest_id;
+        v_debug := v_debug || '[21] Completed export. manifest_id=' || v_manifest_id || '\n';
+    END IF;
 
     v_final_manifest_name := v_manifest_file_prefix || '_ready_' || TO_VARCHAR(v_export_date, 'YYYYMMDD') || v_iteration_padded || '.done';
     v_debug := v_debug || '[22] final_manifest_name=' || v_final_manifest_name || '\n';
