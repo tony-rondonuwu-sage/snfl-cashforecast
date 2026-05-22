@@ -415,7 +415,6 @@ BEGIN
                          'FROM (SELECT v.* FROM ' || v_viewname || ' v ' ||
                          'WHERE v.cnyNumber = ''' || v_cny || ''' ' ||
                          'AND (TO_NUMBER(v.cnyNumber), TO_NUMBER(v.key)) IN (SELECT cny_, record_ FROM ' || v_upsert_table || ' WHERE data_file_id = ' || v_data_file_id || ')) ' ||
-                         'SINGLE = TRUE ' ||
                          'MAX_FILE_SIZE = 268435456 ' ||
                          'INCLUDE_QUERY_ID = FALSE ' ||
                          'HEADER = TRUE';
@@ -469,7 +468,6 @@ BEGIN
                 v_sql := 'COPY INTO @' || v_s3_stage || '/' || v_file_path || ' ' ||
                          'FROM (SELECT record_ key, stream_ts deleted_timestamp FROM ' || v_delete_table || ' ' ||
                          'WHERE data_file_id = ' || v_data_file_id || ') ' ||
-                         'SINGLE = TRUE ' ||
                          'MAX_FILE_SIZE = 268435456 ' ||
                          'INCLUDE_QUERY_ID = FALSE ' ||
                          'HEADER = TRUE';
