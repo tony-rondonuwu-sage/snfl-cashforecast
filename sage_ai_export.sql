@@ -248,7 +248,7 @@ BEGIN
         v_extra_val := CASE WHEN rec.extra_source_columns IS NOT NULL THEN ', m1.' || rec.extra_source_columns ELSE '' END;
         v_extra_filter := CASE WHEN rec.extra_filter_to_records IS NOT NULL THEN ' AND m1.' || rec.extra_filter_to_records ELSE '' END;
         v_whencreated_column := rec.whencreated_column;
-        v_whencreated_filter := CASE WHEN v_whencreated_column IS NOT NULL THEN ' AND m1.' || v_whencreated_column || ' >= DATE_TRUNC(''year'', DATEADD(year, -2, CURRENT_DATE()))' ELSE '' END;
+        v_whencreated_filter := CASE WHEN v_whencreated_column IS NOT NULL THEN ' AND COALESCE(m1.' || v_whencreated_column || ', m1.whenmodified) >= DATE_TRUNC(''year'', DATEADD(year, -2, CURRENT_DATE()))' ELSE '' END;
         
         BEGIN TRANSACTION;
         
@@ -938,13 +938,6 @@ $$;
 -- SECTION 8: INITIAL EXPORT PROCEDURE
 -- ============================================================================
 
-CALL initial_export(
-    'cf',
-    ARRAY_CONSTRUCT('45198058'),
-    ARRAY_CONSTRUCT('company_config_location', 'accounts_payable_vendor'),
-    TRUE
-);
-
 CREATE OR REPLACE PROCEDURE initial_export(
     p_feature VARCHAR,
     p_cnys ARRAY,
@@ -976,6 +969,7 @@ DECLARE
     v_date_filter VARCHAR;
     v_cny_idx NUMBER;
     v_log VARCHAR DEFAULT '';
+    v_row_count VARCHAR;
     res RESULTSET;
     res_cnys RESULTSET;
 BEGIN
@@ -1013,20 +1007,20 @@ BEGIN
             WHILE (v_cny_idx < ARRAY_SIZE(:p_cnys)) DO
                 v_cny := :p_cnys[v_cny_idx]::VARCHAR;
                 v_file_path := v_s3_feature_path || '/' || v_s3_export_path || '/' || v_cny || '/' || v_export_name || '_UPSERT_' || v_export_date_iter || '_';
-                v_log := v_log || 'COPY view=' || v_viewname || ' cny=' || v_cny || ' path=' || v_file_path || '\n';
-                CALL initial_export_copy(:v_s3_stage, :v_file_path, :v_viewname, :v_cny, :v_date_filter);
+                CALL initial_export_copy(:v_s3_stage, :v_file_path, :v_viewname, :v_cny, :v_date_filter) INTO v_row_count;
+                v_log := v_log || 'COPY view=' || v_viewname || ' cny=' || v_cny || ' rows=' || v_row_count || ' path=' || v_file_path || '\n';
                 v_cny_idx := v_cny_idx + 1;
             END WHILE;
         ELSE
             v_sql := 'SELECT DISTINCT cnyNumber FROM ' || v_viewname ||
-                     ' WHERE audit_createddatetime >= ' || v_date_filter;
+                     ' WHERE COALESCE(audit_createddatetime, audit_modifieddatetime) >= ' || v_date_filter;
             v_log := v_log || 'EXEC: ' || v_sql || '\n';
             res_cnys := (EXECUTE IMMEDIATE :v_sql);
             FOR cny_rec IN res_cnys DO
                 v_cny := cny_rec.cnyNumber;
                 v_file_path := v_s3_feature_path || '/' || v_s3_export_path || '/' || v_cny || '/' || v_export_name || '_UPSERT_' || v_export_date_iter || '_';
-                v_log := v_log || 'COPY view=' || v_viewname || ' cny=' || v_cny || ' path=' || v_file_path || '\n';
-                CALL initial_export_copy(:v_s3_stage, :v_file_path, :v_viewname, :v_cny, :v_date_filter);
+                CALL initial_export_copy(:v_s3_stage, :v_file_path, :v_viewname, :v_cny, :v_date_filter) INTO v_row_count;
+                v_log := v_log || 'COPY view=' || v_viewname || ' cny=' || v_cny || ' rows=' || v_row_count || ' path=' || v_file_path || '\n';
             END FOR;
         END IF;
 
@@ -1064,16 +1058,21 @@ AS
 $$
 DECLARE
     v_sql VARCHAR;
+    v_rows_unloaded NUMBER DEFAULT 0;
+    res RESULTSET;
 BEGIN
     v_sql := 'COPY INTO @' || p_s3_stage || '/' || p_file_path || ' ' ||
              'FROM (SELECT v.* FROM ' || p_viewname || ' v ' ||
              'WHERE v.cnyNumber = ''' || p_cny || ''' ' ||
-             'AND v.audit_createddatetime >= ' || p_date_filter || ') ' ||
+             'AND COALESCE(v.audit_createddatetime, v.audit_modifieddatetime) >= ' || p_date_filter || ') ' ||
              'MAX_FILE_SIZE = 268435456 ' ||
              'INCLUDE_QUERY_ID = FALSE ' ||
              'HEADER = TRUE';
-    EXECUTE IMMEDIATE v_sql;
+    res := (EXECUTE IMMEDIATE :v_sql);
+    FOR rec IN res DO
+        v_rows_unloaded := v_rows_unloaded + rec."rows_unloaded";
+    END FOR;
 
-    RETURN v_sql;
+    RETURN v_rows_unloaded::VARCHAR;
 END;
 $$;
