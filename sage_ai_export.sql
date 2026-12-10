@@ -77,6 +77,7 @@ USING (
         ('cf', 'customer', NULL, NULL, NULL, 'whencreated'),
         ('cf', 'vendor', NULL, NULL, NULL, 'whencreated'),
         ('cf', 'term', 'modulekey', 'module', 'modulekey is not null', 'whencreated'),
+        ('cf', 'company', NULL, NULL, NULL, NULL),
         ('cf', 'location', NULL, NULL, NULL, 'whencreated'),
         ('cf', 'pymtdetail', 'modulekey', 'module', NULL, 'whencreated')
     AS src (feature, tablename, extra_source_columns, extra_target_columns, extra_filter_to_records, whencreated_column)
@@ -103,6 +104,7 @@ USING (
         ('cf', 'accounts_payable_vendor', 'vendor', NULL),
         ('cf', 'accounts_receivable_term', 'term', 'module = ''4.AR'''),
         ('cf', 'accounts_payable_term', 'term', 'module = ''3.AP'''),
+        ('cf', 'company_config_company_preference', 'company', NULL),
         ('cf', 'company_config_location', 'location', NULL)
     AS src (feature, viewname, tablename, extra_filter)
 ) AS source
@@ -172,29 +174,35 @@ CREATE OR REPLACE TABLE cf_delete_records (
 -- ============================================================================
 -- SECTION 3: VIEWS AND STREAMS FOR CASHFORECASTING-ENABLED COMPANIES
 -- ============================================================================
-
-CREATE OR REPLACE PROCEDURE create_views_and_streams(p_feature VARCHAR)
+DROP PROCEDURE IF EXISTS create_views_and_streams(VARCHAR);
+CREATE OR REPLACE PROCEDURE create_views_and_streams(p_feature VARCHAR, p_tablename VARCHAR DEFAULT NULL)
 RETURNS STRING
 LANGUAGE SQL
 AS
 $$
 DECLARE
     v_tablename VARCHAR;
+    v_cny_col_name VARCHAR;
     v_view_name VARCHAR;
     v_stream_name VARCHAR;
     v_sql VARCHAR;
     v_count INTEGER DEFAULT 0;
     res RESULTSET;
 BEGIN
-    res := (SELECT tablename FROM conf_streams WHERE feature = :p_feature);
+    IF (p_tablename IS NOT NULL) THEN
+        res := (SELECT tablename FROM conf_streams WHERE feature = :p_feature AND tablename = :p_tablename);
+    ELSE
+        res := (SELECT tablename FROM conf_streams WHERE feature = :p_feature);
+    END IF;
     FOR rec IN res DO
         v_tablename := rec.tablename;
+        v_cny_col_name := CASE WHEN v_tablename = 'company' THEN 'record_' ELSE 'cny_' END;
         v_view_name := p_feature || '_enabled_' || v_tablename;
         v_stream_name := p_feature || '_enabled_st_' || v_tablename;
         v_sql := 'CREATE OR REPLACE VIEW ' || v_view_name || ' AS ' ||
                  'SELECT m1.* FROM ICRW_SCHEMA.' || v_tablename || ' m1 ' ||
                  'INNER JOIN ICRW_SCHEMA.companypref cp ' ||
-                 'ON m1.cny_ = cp.cny_ ' ||
+                 'ON m1.' || v_cny_col_name || ' = cp.cny_ ' ||
                  'AND cp.property = ''ENABLECASHFLOW'' ' ||
                  'AND cp.value = ''T''';
         EXECUTE IMMEDIATE v_sql;
@@ -223,6 +231,7 @@ AS
 $$
 DECLARE
     v_tablename VARCHAR;
+    v_cny_col_name VARCHAR;
     v_stream_name VARCHAR;
     v_extra_col VARCHAR;
     v_extra_val VARCHAR;
@@ -242,6 +251,7 @@ BEGIN
     res := (SELECT tablename, extra_source_columns, extra_target_columns, extra_filter_to_records, whencreated_column FROM conf_streams WHERE feature = :p_feature);
     FOR rec IN res DO
         v_tablename := rec.tablename;
+        v_cny_col_name := CASE WHEN v_tablename = 'company' THEN 'record_' ELSE 'cny_' END;
         v_stream_name := p_feature || '_enabled_st_' || v_tablename;
         
         v_extra_col := CASE WHEN rec.extra_target_columns IS NOT NULL THEN ', ' || rec.extra_target_columns ELSE '' END;
@@ -250,24 +260,34 @@ BEGIN
         v_whencreated_column := rec.whencreated_column;
         v_whencreated_filter := CASE WHEN v_whencreated_column IS NOT NULL THEN ' AND COALESCE(m1.' || v_whencreated_column || ', m1.whenmodified) >= DATE_TRUNC(''year'', DATEADD(year, -2, CURRENT_DATE()))' ELSE '' END;
         
-        BEGIN TRANSACTION;
-        
-        EXECUTE IMMEDIATE 
-            'INSERT INTO ' || v_upsert_table || ' (cny_, record_, tablename' || v_extra_col || ', operation_type) ' ||
-            'SELECT m1.cny_, m1.record_, ''' || v_tablename || '''' || v_extra_val || ', ' ||
-            'CASE WHEN m1.METADATA$ISUPDATE = TRUE THEN ''U'' ELSE ''I'' END ' ||
-            'FROM ' || v_stream_name || ' m1 WHERE m1.METADATA$ACTION = ''INSERT''' || v_extra_filter || v_whencreated_filter;
-        v_upsert_count := SQLROWCOUNT;
-        
-        EXECUTE IMMEDIATE 
-            'INSERT INTO ' || v_delete_table || ' (cny_, record_, tablename' || v_extra_col || ') ' ||
-            'SELECT m1.cny_, m1.record_, ''' || v_tablename || '''' || v_extra_val || ' ' ||
-            'FROM ' || v_stream_name || ' m1 WHERE m1.METADATA$ACTION = ''DELETE'' AND m1.METADATA$ISUPDATE = FALSE' || v_extra_filter;
-        v_delete_count := SQLROWCOUNT;
-        
-        COMMIT;
-        
-        v_result := v_result || IFF(v_result != '', ', ', '') || UPPER(v_tablename) || '(' || v_upsert_count || ' upserts, ' || v_delete_count || ' deletes)';
+        BEGIN
+            BEGIN TRANSACTION;
+            
+            EXECUTE IMMEDIATE 
+                'INSERT INTO ' || v_upsert_table || ' (cny_, record_, tablename' || v_extra_col || ', operation_type) ' ||
+                'SELECT m1.' || v_cny_col_name || ', m1.record_, ''' || v_tablename || '''' || v_extra_val || ', ' ||
+                'CASE WHEN m1.METADATA$ISUPDATE = TRUE THEN ''U'' ELSE ''I'' END ' ||
+                'FROM ' || v_stream_name || ' m1 WHERE m1.METADATA$ACTION = ''INSERT''' || v_extra_filter || v_whencreated_filter;
+            v_upsert_count := SQLROWCOUNT;
+            
+            EXECUTE IMMEDIATE 
+                'INSERT INTO ' || v_delete_table || ' (cny_, record_, tablename' || v_extra_col || ') ' ||
+                'SELECT m1.' || v_cny_col_name || ', m1.record_, ''' || v_tablename || '''' || v_extra_val || ' ' ||
+                'FROM ' || v_stream_name || ' m1 WHERE m1.METADATA$ACTION = ''DELETE'' AND m1.METADATA$ISUPDATE = FALSE' || v_extra_filter ||
+                ' AND CASE ' ||
+                'WHEN NOT EXISTS (SELECT 1 FROM ' || v_upsert_table || ' u WHERE u.tablename = ''' || v_tablename || ''' AND u.cny_ = m1.' || v_cny_col_name || ' AND u.record_ = m1.record_ AND u.data_file_id IS NULL AND u.operation_type = ''I'') THEN TRUE ' ||
+                'WHEN NOT EXISTS (SELECT 1 FROM ICRW_SCHEMA.' || v_tablename || ' src WHERE src.' || v_cny_col_name || ' = m1.' || v_cny_col_name || ' AND src.record_ = m1.record_) THEN TRUE ' ||
+                'ELSE FALSE END';
+            v_delete_count := SQLROWCOUNT;
+            
+            COMMIT;
+            
+            v_result := v_result || IFF(v_result != '', ', ', '') || UPPER(v_tablename) || '(' || v_upsert_count || ' upserts, ' || v_delete_count || ' deletes)';
+        EXCEPTION
+            WHEN OTHER THEN
+                ROLLBACK;
+                v_result := v_result || IFF(v_result != '', ', ', '') || UPPER(v_tablename) || '(ERROR: ' || SQLERRM || ')';
+        END;
     END FOR;
     
     RETURN 'Processed [' || p_feature || ']: ' || v_result;
@@ -581,8 +601,9 @@ AS
 -- SECTION 6: ENABLE TASKS
 -- ============================================================================
 
-ALTER TASK cf_task_export_to_s3 RESUME;
-ALTER TASK cf_task_consume_streams RESUME;
+-- Commenting this out because Teja has a task to call cf_run_pipeline_with_notification
+-- ALTER TASK cf_task_export_to_s3 RESUME;
+-- ALTER TASK cf_task_consume_streams RESUME;
 
 
 -- ============================================================================
@@ -970,10 +991,10 @@ DECLARE
     v_cny_idx NUMBER;
     v_log VARCHAR DEFAULT '';
     v_row_count VARCHAR;
+    v_whencreated_column VARCHAR;
     res RESULTSET;
     res_cnys RESULTSET;
 BEGIN
-    v_date_filter := 'DATE_TRUNC(''year'', DATEADD(year, -2, CURRENT_DATE()))';
     v_iteration_padded := LPAD(TO_VARCHAR(p_iteration), 6, '0');
     v_export_date_iter := TO_VARCHAR(v_export_date, 'YYYYMMDD') || v_iteration_padded;
 
@@ -992,15 +1013,24 @@ BEGIN
     v_log := v_log || 'feature_path=' || v_s3_feature_path || ' export_path=' || v_s3_export_path || '\n';
 
     res := (
-        SELECT viewname
-        FROM conf_api_views
-        WHERE feature = :p_feature
+        SELECT av.viewname, cs.whencreated_column
+        FROM conf_api_views av
+        LEFT JOIN conf_streams cs ON cs.feature = av.feature AND cs.tablename = av.tablename
+        WHERE av.feature = :p_feature
           AND (:p_viewnames IS NULL OR ARRAY_SIZE(:p_viewnames) = 0
-               OR viewname IN (SELECT value::VARCHAR FROM TABLE(FLATTEN(input => :p_viewnames))))
+               OR av.viewname IN (SELECT value::VARCHAR FROM TABLE(FLATTEN(input => :p_viewnames))))
     );
     FOR view_rec IN res DO
         v_viewname := view_rec.viewname;
         v_export_name := UPPER(v_viewname);
+        v_whencreated_column := view_rec.whencreated_column;
+
+        -- Skip date filtering if whencreated_column is null for this table
+        IF (v_whencreated_column IS NOT NULL) THEN
+            v_date_filter := 'DATE_TRUNC(''year'', DATEADD(year, -2, CURRENT_DATE()))';
+        ELSE
+            v_date_filter := NULL;
+        END IF;
 
         IF (:p_cnys IS NOT NULL AND ARRAY_SIZE(:p_cnys) > 0) THEN
             v_cny_idx := 0;
@@ -1012,8 +1042,12 @@ BEGIN
                 v_cny_idx := v_cny_idx + 1;
             END WHILE;
         ELSE
-            v_sql := 'SELECT DISTINCT cnyNumber FROM ' || v_viewname ||
-                     ' WHERE COALESCE(audit_createddatetime, audit_modifieddatetime) >= ' || v_date_filter;
+            IF (v_date_filter IS NOT NULL) THEN
+                v_sql := 'SELECT DISTINCT cnyNumber FROM ' || v_viewname ||
+                         ' WHERE COALESCE(audit_createddatetime, audit_modifieddatetime) >= ' || v_date_filter;
+            ELSE
+                v_sql := 'SELECT DISTINCT cnyNumber FROM ' || v_viewname;
+            END IF;
             v_log := v_log || 'EXEC: ' || v_sql || '\n';
             res_cnys := (EXECUTE IMMEDIATE :v_sql);
             FOR cny_rec IN res_cnys DO
@@ -1063,8 +1097,11 @@ DECLARE
 BEGIN
     v_sql := 'COPY INTO @' || p_s3_stage || '/' || p_file_path || ' ' ||
              'FROM (SELECT v.* FROM ' || p_viewname || ' v ' ||
-             'WHERE v.cnyNumber = ''' || p_cny || ''' ' ||
-             'AND COALESCE(v.audit_createddatetime, v.audit_modifieddatetime) >= ' || p_date_filter || ') ' ||
+             'WHERE v.cnyNumber = ''' || p_cny || '''';
+    IF (p_date_filter IS NOT NULL) THEN
+        v_sql := v_sql || ' AND COALESCE(v.audit_createddatetime, v.audit_modifieddatetime) >= ' || p_date_filter;
+    END IF;
+    v_sql := v_sql || ') ' ||
              'MAX_FILE_SIZE = 268435456 ' ||
              'INCLUDE_QUERY_ID = FALSE ' ||
              'HEADER = TRUE';
