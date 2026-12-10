@@ -372,7 +372,7 @@ SELECT
     accounts_payable_bill.modifiedby AS audit_modifiedby ,
     audit_createdByUser.loginid                        AS audit_createdByUser_id,
     audit_modifiedByUser.loginid                       AS audit_modifiedByUser_id,
-    accounts_payable_bill.whencreated AS audit_createddatetime ,
+    accounts_payable_bill.auwhencreated AS audit_createddatetime ,
     accounts_payable_bill.whenmodified AS audit_modifieddatetime ,
     accounts_payable_bill.basecurr AS currency_basecurrency ,
     accounts_payable_bill.currency AS currency_txncurrency ,
@@ -1125,6 +1125,63 @@ LEFT JOIN SIF_SAGE_VIEWS.V_SA_location parent ON parent.cny_ = company_config_lo
 LEFT JOIN SIF_SAGE_VIEWS.V_SA_employee manageremp ON manageremp.cny_ = company_config_location.cny_ and manageremp.employeeid = company_config_location.employeekey
 LEFT JOIN SIF_SAGE_VIEWS.V_SA_contact mcontact ON manageremp.cny_ = company_config_location.cny_ and manageremp.employeeid = company_config_location.employeekey and mcontact.cny_ = company_config_location.cny_  and mcontact.record_ = manageremp.contactkey
 LEFT JOIN SIF_SAGE_VIEWS.V_SA_LOCATION entity ON entity.cny_ = company_config_location.cny_ AND entity.record_ = company_config_location.entitykey
+
+;
+
+
+------ CONTENT OF company_config_company_preference
+
+CREATE OR REPLACE SECURE VIEW COMPANY_CONFIG_COMPANY_PREFERENCE
+ COMMENT =  "Version=5d46b435-b116-4379-9a89-9ca3a2b867f9 "
+ AS SELECT
+
+company_config_company_preference.record_ AS cnyNumber,
+company_config_company_preference.record_ AS key,
+company_config_company_preference.title AS id,
+company_config_company_preference.contractcustomerid AS contractcustomerid,
+company_config_company_preference.name AS name,
+company_config_company_preference.legalname AS legalname,
+company_config_company_preference.taxid AS taxid,
+company_config_company_preference.siret AS internationaltaxid,
+
+-- legalAddress
+company_config_company_preference.legaladdress1 AS legaladdress_addressline1,
+company_config_company_preference.legaladdress2 AS legaladdress_addressline2,
+company_config_company_preference.legaladdress3 AS legaladdress_addressline3,
+company_config_company_preference.legalcity AS legaladdress_city,
+company_config_company_preference.legalstate AS legaladdress_stateorregion,
+company_config_company_preference.legalzipcode AS legaladdress_postcode,
+company_config_company_preference.legalcountry AS legaladdress_country,
+
+-- companyAddress
+company_config_company_preference.address1 AS companyaddress_addressline1,
+company_config_company_preference.address2 AS companyaddress_addressline2,
+company_config_company_preference.address3 AS companyaddress_addressline3,
+company_config_company_preference.city AS companyaddress_city,
+company_config_company_preference.country AS companyaddress_country,
+company_config_company_preference.state AS companyaddress_stateorregion,
+company_config_company_preference.zipcode AS companyaddress_postcode,
+
+-- administrativeContact
+company_config_company_preference.admin_user_key AS administrativecontact_adminuser_key,
+adminuser.loginid AS administrativecontact_adminuser_id,
+company_config_company_preference.contactname AS administrativecontact_name,
+company_config_company_preference.contactphone AS administrativecontact_phone,
+company_config_company_preference.contactemail AS administrativecontact_email,
+company_config_company_preference.fax AS administrativecontact_fax,
+
+-- branding (only the file name is available; no LOGODATA column on V_SA_COMPANY)
+company_config_company_preference.logo AS branding_companylogo_filename,
+company_config_company_preference.addresscountrydefault AS defaultcountryforaddresses,
+
+-- audit
+company_config_company_preference.created AS audit_createddatetime,
+company_config_company_preference.created AS audit_modifieddatetime
+
+
+FROM SIF_SAGE_VIEWS.V_SA_COMPANY company_config_company_preference
+
+LEFT JOIN SIF_SAGE_VIEWS.V_SA_userinfo adminuser ON adminuser.cny_ = company_config_company_preference.record_ AND adminuser.record_ = company_config_company_preference.admin_user_key
 
 ;
 
